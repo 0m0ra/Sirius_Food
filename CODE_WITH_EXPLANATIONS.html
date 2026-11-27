@@ -1,0 +1,1328 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Сириус.Еда — код с пояснениями</title><style>body{font:16px/1.6 system-ui;max-width:1100px;margin:40px auto;padding:0 24px;color:#203039}h1,h2{line-height:1.3}h2{margin-top:55px}pre{background:#f2f4f6;padding:20px;overflow:auto;font:13px/1.5 monospace}@media print{pre{white-space:pre-wrap;overflow-wrap:anywhere}h2{break-before:page}}</style><h1>Весь код проекта с пояснениями</h1><p>Исполняемые файлы лежат рядом в исходной структуре каталогов. Этот документ позволяет читать реализацию подряд. Начало работы: README.md. Автоматически сгенерированные delivery_pb2.py и delivery_pb2_grpc.py, а также lockfile включены в архив, но не дублируются в этом тексте.</p><h2>.dockerignore</h2><p>Конфигурация зависимостей, сборки или тестового запуска; используется командами из README.</p><pre><code>.env
+.git
+.venv
+**/__pycache__
+frontend/node_modules
+frontend/.next
+*.db
+artifacts
+</code></pre><h2>.env.example</h2><p>Конфигурация зависимостей, сборки или тестового запуска; используется командами из README.</p><pre><code>JWT_SECRET=replace-with-at-least-32-random-characters
+SERVICE_TOKEN=replace-with-a-separate-service-secret
+POSTGRES_PASSWORD=sirius-local-db
+RABBIT_PASSWORD=sirius-local-rabbit
+SEED_PASSWORD=Student-demo-2026!
+ENV=development
+</code></pre><h2>.github/workflows/tests.yml</h2><p>Пример CI для backend-тестов и production-сборки frontend.</p><pre><code>name: tests
+on: [push, pull_request]
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: &#x27;3.12&#x27;}
+      - run: pip install -r requirements.txt
+      - run: python -m grpc_tools.protoc -Iproto --python_out=. --grpc_python_out=. proto/delivery.proto
+      - run: pytest -q
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run: {working-directory: frontend}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: &#x27;22&#x27;}
+      - run: npm ci
+      - run: npm run build
+</code></pre><h2>.gitignore</h2><p>Конфигурация зависимостей, сборки или тестового запуска; используется командами из README.</p><pre><code>.env
+.venv/
+__pycache__/
+*.db
+node_modules/
+.next/
+artifacts/
+.pytest_cache/
+</code></pre><h2>Dockerfile</h2><p>Установка Python-зависимостей и генерация gRPC-кода внутри образа.</p><pre><code>FROM python:3.12-slim
+WORKDIR /code
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+RUN python -m grpc_tools.protoc -Iproto --python_out=. --grpc_python_out=. proto/delivery.proto
+ENV PYTHONPATH=/code PYTHONUNBUFFERED=1
+CMD [&quot;uvicorn&quot;, &quot;app.main:app&quot;, &quot;--host&quot;, &quot;0.0.0.0&quot;, &quot;--port&quot;, &quot;8000&quot;]
+</code></pre><h2>app/core/celery_app.py</h2><p>Настройки и внешние механизмы приложения: аутентификация, ограничения запросов, брокеры и обработка ошибок.</p><pre><code>from celery import Celery
+from app.core.config import REDIS_URL
+celery_app = Celery(&quot;sirius_food&quot;, broker=REDIS_URL, backend=REDIS_URL, include=[&quot;app.tasks.receipts&quot;])
+celery_app.conf.update(task_acks_late=True, task_reject_on_worker_lost=True,
+    worker_prefetch_multiplier=1, task_track_started=True,
+    task_serializer=&quot;json&quot;, accept_content=[&quot;json&quot;], result_serializer=&quot;json&quot;,
+    broker_transport_options={&quot;visibility_timeout&quot;: 3600},
+    beat_schedule={&quot;cleanup-every-minute&quot;: {&quot;task&quot;: &quot;app.tasks.receipts.cleanup&quot;, &quot;schedule&quot;: 60.0}})
+</code></pre><h2>app/core/config.py</h2><p>Настройки и внешние механизмы приложения: аутентификация, ограничения запросов, брокеры и обработка ошибок.</p><pre><code>import os
+DATABASE_URL = os.getenv(&quot;DATABASE_URL&quot;, &quot;sqlite:///./sirius.db&quot;)
+REDIS_URL = os.getenv(&quot;REDIS_URL&quot;, &quot;redis://localhost:6379/0&quot;)
+RABBITMQ_URL = os.getenv(&quot;RABBITMQ_URL&quot;, &quot;amqp://sirius:sirius-local-rabbit@localhost:5672/&quot;)
+JWT_SECRET = os.environ[&quot;JWT_SECRET&quot;]
+if len(JWT_SECRET) &lt; 32:
+    raise RuntimeError(&quot;JWT_SECRET must have at least 32 characters&quot;)
+SERVICE_TOKEN = os.environ[&quot;SERVICE_TOKEN&quot;]
+ENV = os.getenv(&quot;ENV&quot;, &quot;development&quot;)
+DELIVERY_ADDRESS = os.getenv(&quot;DELIVERY_ADDRESS&quot;, &quot;localhost:50051&quot;)
+</code></pre><h2>app/core/dependencies.py</h2><p>Настройки и внешние механизмы приложения: аутентификация, ограничения запросов, брокеры и обработка ошибок.</p><pre><code>import jwt
+from fastapi import Depends, HTTPException
+from fastapi.security import OAuth2PasswordBearer
+from app.database import get_db
+from app.models import User
+from app.core.security import decode
+oauth2 = OAuth2PasswordBearer(tokenUrl=&quot;auth/login&quot;)
+def get_current_user(value=Depends(oauth2), db=Depends(get_db)):
+    try:
+        user = db.get(User, int(decode(value)[&quot;sub&quot;]))
+    except (jwt.InvalidTokenError, ValueError, KeyError):
+        user = None
+    if user is None:
+        raise HTTPException(401, &quot;Invalid or expired token&quot;, headers={&quot;WWW-Authenticate&quot;: &quot;Bearer&quot;})
+    return user
+def require_role(*roles):
+    def check(user=Depends(get_current_user)):
+        if user.role not in roles:
+            raise HTTPException(403, &quot;Role not allowed&quot;)
+        return user
+    return check
+</code></pre><h2>app/core/errors.py</h2><p>Настройки и внешние механизмы приложения: аутентификация, ограничения запросов, брокеры и обработка ошибок.</p><pre><code>class DomainError(Exception):
+    status = 400
+class NotFound(DomainError):
+    status = 404
+class Forbidden(DomainError):
+    status = 403
+class Conflict(DomainError):
+    status = 409
+class Unavailable(DomainError):
+    status = 503
+</code></pre><h2>app/core/rabbitmq.py</h2><p>Настройки и внешние механизмы приложения: аутентификация, ограничения запросов, брокеры и обработка ошибок.</p><pre><code>import aio_pika
+from app.core.config import RABBITMQ_URL
+async def connect(): return await aio_pika.connect_robust(RABBITMQ_URL)
+async def topology(channel):
+    exchange = await channel.declare_exchange(&quot;sirius_events&quot;, aio_pika.ExchangeType.TOPIC, durable=True)
+    dlx = await channel.declare_exchange(&quot;sirius_dlx&quot;, aio_pika.ExchangeType.DIRECT, durable=True)
+    queues = {}
+    for name in [&quot;kitchen&quot;, &quot;delivery&quot;]:
+        dead = await channel.declare_queue(name + &quot;_dlq&quot;, durable=True)
+        await dead.bind(dlx, routing_key=name)
+        queue = await channel.declare_queue(name + &quot;_queue&quot;, durable=True, arguments={
+            &quot;x-dead-letter-exchange&quot;: &quot;sirius_dlx&quot;, &quot;x-dead-letter-routing-key&quot;: name})
+        await queue.bind(exchange, routing_key=&quot;order.paid&quot;)
+        queues[name] = queue
+    # cancelled events are retained for review even though no bonus saga is selected.
+    audit = await channel.declare_queue(&quot;audit_queue&quot;, durable=True)
+    await audit.bind(exchange, routing_key=&quot;order.#&quot;)
+    return exchange, queues
+</code></pre><h2>app/core/rate_limit.py</h2><p>Настройки и внешние механизмы приложения: аутентификация, ограничения запросов, брокеры и обработка ошибок.</p><pre><code>import hashlib
+from redis.exceptions import RedisError
+from fastapi import HTTPException
+from app.core.redis import redis
+SCRIPT = &quot;&quot;&quot;
+local n = redis.call(&#x27;INCR&#x27;, KEYS[1])
+if n == 1 then redis.call(&#x27;EXPIRE&#x27;, KEYS[1], ARGV[1]) end
+return n
+&quot;&quot;&quot;
+def check_login(ip, username):
+    # IP and account limits are independent: changing usernames does not bypass IP protection.
+    keys = [&quot;login:ip:&quot; + ip, &quot;login:user:&quot; + hashlib.sha256(username.lower().encode()).hexdigest()]
+    try:
+        counts = [int(redis.eval(SCRIPT, 1, key, 60)) for key in keys]
+    except RedisError:
+        raise HTTPException(503, &quot;Login limiter unavailable&quot;)
+    if counts[0] &gt; 30 or counts[1] &gt; 5:
+        raise HTTPException(429, &quot;Too many login attempts&quot;, headers={&quot;Retry-After&quot;: &quot;60&quot;})
+</code></pre><h2>app/core/redis.py</h2><p>Настройки и внешние механизмы приложения: аутентификация, ограничения запросов, брокеры и обработка ошибок.</p><pre><code>from redis import Redis
+from app.core.config import REDIS_URL
+redis = Redis.from_url(REDIS_URL, decode_responses=True, socket_timeout=2, socket_connect_timeout=2)
+</code></pre><h2>app/core/security.py</h2><p>Настройки и внешние механизмы приложения: аутентификация, ограничения запросов, брокеры и обработка ошибок.</p><pre><code>from datetime import datetime, timedelta, timezone
+import bcrypt
+import jwt
+from app.core.config import JWT_SECRET
+def hash_password(password):
+    raw = password.encode()
+    if len(raw) &gt; 72:
+        raise ValueError(&quot;Password must be at most 72 UTF-8 bytes&quot;)
+    return bcrypt.hashpw(raw, bcrypt.gensalt()).decode()
+def verify_password(password, hashed):
+    return len(password.encode()) &lt;= 72 and bcrypt.checkpw(password.encode(), hashed.encode())
+def token(user_id):
+    now = datetime.now(timezone.utc)
+    return jwt.encode({&quot;sub&quot;: str(user_id), &quot;iat&quot;: now, &quot;exp&quot;: now + timedelta(minutes=30),
+                       &quot;iss&quot;: &quot;sirius-food&quot;, &quot;aud&quot;: &quot;sirius-api&quot;}, JWT_SECRET, algorithm=&quot;HS256&quot;)
+def decode(value):
+    return jwt.decode(value, JWT_SECRET, algorithms=[&quot;HS256&quot;], issuer=&quot;sirius-food&quot;,
+                      audience=&quot;sirius-api&quot;, options={&quot;require&quot;: [&quot;sub&quot;, &quot;exp&quot;, &quot;iat&quot;]})
+</code></pre><h2>app/database.py</h2><p>Создание engine, фабрики сессий и FastAPI dependency. SQLite допускается для тестов.</p><pre><code>from sqlalchemy import create_engine
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from app.core.config import DATABASE_URL
+class Base(DeclarativeBase):
+    pass
+engine = create_engine(DATABASE_URL, pool_pre_ping=True,
+    connect_args={&quot;check_same_thread&quot;: False} if DATABASE_URL.startswith(&quot;sqlite&quot;) else {})
+SessionLocal = sessionmaker(engine, expire_on_commit=False)
+def get_db():
+    with SessionLocal() as db:
+        yield db
+</code></pre><h2>app/main.py</h2><p>Сборка приложения, прогрев меню, CORS, подключение роутеров и единая трансляция доменных ошибок.</p><pre><code>from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from app.core.config import ENV
+from app.core.errors import DomainError
+from app.database import SessionLocal
+from app.modules.menu.repository import MenuRepository
+from app.modules.users.router import router as users
+from app.modules.menu.router import router as menu
+from app.modules.orders.router import router as orders
+from app.modules.delivery.router import router as delivery
+@asynccontextmanager
+async def lifespan(app):
+    # Warm-up is synchronous startup work, before requests are accepted.
+    with SessionLocal() as db: MenuRepository(db).get_all()
+    yield
+app = FastAPI(title=&quot;Сириус.Еда&quot;, lifespan=lifespan,
+              docs_url=None if ENV == &quot;production&quot; else &quot;/docs&quot;,
+              redoc_url=None, openapi_url=None if ENV == &quot;production&quot; else &quot;/openapi.json&quot;)
+app.add_middleware(CORSMiddleware, allow_origins=[&quot;http://localhost:3000&quot;, &quot;http://127.0.0.1:3000&quot;],
+                   allow_methods=[&quot;GET&quot;, &quot;POST&quot;, &quot;PUT&quot;], allow_headers=[&quot;Authorization&quot;, &quot;Content-Type&quot;])
+@app.exception_handler(DomainError)
+async def domain_error(request: Request, exc: DomainError):
+    return JSONResponse(status_code=exc.status, content={&quot;detail&quot;: str(exc)})
+for r in [users, menu, orders, delivery]: app.include_router(r)
+@app.get(&quot;/health&quot;)
+def health(): return {&quot;status&quot;: &quot;ok&quot;}
+</code></pre><h2>app/models.py</h2><p>SQL-модели монолита: пользователи, блюда, заказы, журнал задач, outbox и дедупликация кухни.</p><pre><code>from datetime import datetime, timezone
+from sqlalchemy import Column, Integer, String, Boolean, Numeric, ForeignKey, JSON, DateTime
+from app.database import Base
+def now():
+    return datetime.now(timezone.utc)
+class User(Base):
+    __tablename__ = &quot;users&quot;
+    id = Column(Integer, primary_key=True)
+    email = Column(String, unique=True, nullable=False)
+    name = Column(String, nullable=False)
+    password_hash = Column(String, nullable=False)
+    role = Column(String, nullable=False, default=&quot;student&quot;)
+    balance = Column(Numeric(12, 2), nullable=False, default=0)
+class MenuItem(Base):
+    __tablename__ = &quot;menu_items&quot;
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False)
+    price = Column(Numeric(12, 2), nullable=False)
+    category_id = Column(Integer, nullable=False, default=1)
+    is_available = Column(Boolean, nullable=False, default=True)
+class Order(Base):
+    __tablename__ = &quot;orders&quot;
+    id = Column(Integer, primary_key=True)
+    user_id = Column(ForeignKey(&quot;users.id&quot;), nullable=False)
+    item_id = Column(ForeignKey(&quot;menu_items.id&quot;), nullable=False)
+    quantity = Column(Integer, nullable=False)
+    total = Column(Numeric(12, 2), nullable=False)
+    status = Column(String, nullable=False, default=&quot;processing&quot;)
+class Outbox(Base):
+    __tablename__ = &quot;outbox&quot;
+    id = Column(String, primary_key=True)
+    topic = Column(String, nullable=False)
+    payload = Column(JSON, nullable=False)
+    published = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), default=now)
+class ProcessedEvent(Base):
+    __tablename__ = &quot;processed_events&quot;
+    key = Column(String, primary_key=True)
+class KitchenOrder(Base):
+    __tablename__ = &quot;kitchen_orders&quot;
+    order_id = Column(Integer, primary_key=True)
+    status = Column(String, default=&quot;queued&quot;)
+class TaskLog(Base):
+    __tablename__ = &quot;task_logs&quot;
+    key = Column(String, primary_key=True)
+    created_at = Column(DateTime(timezone=True), default=now)
+</code></pre><h2>app/modules/delivery/repository.py</h2><p>Модуль приложения: router принимает HTTP, service проверяет правила, repository обращается к внешним системам.</p><pre><code>import grpc
+import delivery_pb2 as pb
+import delivery_pb2_grpc as rpc
+from app.core.config import DELIVERY_ADDRESS, SERVICE_TOKEN
+from app.core.errors import NotFound, Conflict, Unavailable, DomainError
+class DeliveryGrpcClient:
+    def call(self, method, request):
+        try:
+            with grpc.insecure_channel(DELIVERY_ADDRESS) as channel:
+                return getattr(rpc.DeliveryServiceStub(channel), method)(request, timeout=3,
+                    metadata=((&quot;x-service-token&quot;, SERVICE_TOKEN),))
+        except grpc.RpcError as e:
+            if e.code() == grpc.StatusCode.NOT_FOUND: raise NotFound(&quot;Delivery not found&quot;)
+            if e.code() in [grpc.StatusCode.ALREADY_EXISTS, grpc.StatusCode.ABORTED]: raise Conflict(e.details())
+            if e.code() in [grpc.StatusCode.FAILED_PRECONDITION, grpc.StatusCode.INVALID_ARGUMENT]: raise DomainError(e.details())
+            raise Unavailable(&quot;Delivery service unavailable&quot;)
+    def get(self, oid):
+        x = self.call(&quot;GetDelivery&quot;, pb.GetDeliveryRequest(order_id=oid))
+        return {&quot;id&quot;: x.id, &quot;courier_id&quot;: x.courier_id, &quot;status&quot;: x.status}
+    def assign(self, oid, cid):
+        x = self.call(&quot;AssignCourier&quot;, pb.AssignCourierRequest(order_id=oid, courier_id=cid))
+        return {&quot;delivery_id&quot;: x.delivery_id, &quot;status&quot;: x.status}
+    def complete(self, did):
+        x = self.call(&quot;CompleteDelivery&quot;, pb.CompleteDeliveryRequest(delivery_id=did))
+        return {&quot;status&quot;: x.status}
+</code></pre><h2>app/modules/delivery/router.py</h2><p>Модуль приложения: router принимает HTTP, service проверяет правила, repository обращается к внешним системам.</p><pre><code>from fastapi import APIRouter, Depends
+from app.database import get_db
+from app.schemas import Assign
+from app.core.dependencies import get_current_user, require_role
+from app.modules.orders.repository import OrderRepository
+from .repository import DeliveryGrpcClient
+from .service import DeliveryService
+router = APIRouter(prefix=&quot;/delivery&quot;, tags=[&quot;delivery&quot;])
+def service(db=Depends(get_db)): return DeliveryService(DeliveryGrpcClient(), OrderRepository(db))
+@router.post(&quot;/assign&quot;)
+def assign(p: Assign, u=Depends(require_role(&quot;admin&quot;)), s=Depends(service)):
+    return s.assign(p.order_id, p.courier_id, u)
+@router.get(&quot;/{order_id}&quot;)
+def get(order_id: int, u=Depends(get_current_user), s=Depends(service)):
+    return s.get(order_id, u)
+@router.post(&quot;/{order_id}/complete&quot;)
+def complete(order_id: int, u=Depends(require_role(&quot;courier&quot;, &quot;admin&quot;)), s=Depends(service)):
+    return s.complete(order_id, u)
+</code></pre><h2>app/modules/delivery/service.py</h2><p>Модуль приложения: router принимает HTTP, service проверяет правила, repository обращается к внешним системам.</p><pre><code>from typing import Protocol
+from app.core.errors import Forbidden, NotFound, Conflict
+class DeliveryPort(Protocol):
+    def get(self, oid): ...
+    def assign(self, oid, cid): ...
+    def complete(self, did): ...
+class DeliveryService:
+    def __init__(self, client: DeliveryPort, orders): self.client, self.orders = client, orders
+    def get(self, oid, actor):
+        order = self.orders.order(oid)
+        if not order: raise NotFound(&quot;Order not found&quot;)
+        if actor.role not in (&quot;admin&quot;, &quot;courier&quot;) and order.user_id != actor.id:
+            raise Forbidden(&quot;Another user&#x27;s delivery&quot;)
+        data = self.client.get(oid)
+        if actor.role == &quot;courier&quot; and data[&quot;courier_id&quot;] != actor.id:
+            raise Forbidden(&quot;Another courier&#x27;s delivery&quot;)
+        return data
+    def assign(self, oid, cid, actor):
+        if actor.role != &quot;admin&quot;: raise Forbidden(&quot;Admin required&quot;)
+        order, courier = self.orders.order(oid), self.orders.user(cid)
+        if not order or not courier: raise NotFound(&quot;Order or courier not found&quot;)
+        if courier.role != &quot;courier&quot;: raise Conflict(&quot;User is not a courier&quot;)
+        if order.status != &quot;paid&quot;: raise Conflict(&quot;Order must be paid&quot;)
+        return self.client.assign(oid, cid)
+    def complete(self, oid, actor):
+        if actor.role not in (&quot;courier&quot;, &quot;admin&quot;): raise Forbidden(&quot;Courier required&quot;)
+        data = self.get(oid, actor)
+        return self.client.complete(data[&quot;id&quot;])
+</code></pre><h2>app/modules/menu/repository.py</h2><p>Cache-Aside реализован рядом с SQL. При промахе выполняются lock и повторная проверка; запись инвалидирует общий кеш и категории.</p><pre><code>import json
+import logging
+import os
+from sqlalchemy import select
+from redis.exceptions import RedisError, LockError
+from app.models import MenuItem
+from app.core.errors import NotFound, Unavailable
+from app.core.redis import redis
+log = logging.getLogger(__name__)
+def serialize(x):
+    return {&quot;id&quot;: x.id, &quot;name&quot;: x.name, &quot;price&quot;: str(x.price),
+            &quot;category_id&quot;: x.category_id, &quot;is_available&quot;: x.is_available}
+class MenuRepository:
+    def __init__(self, db, cache=None):
+        self.db, self.cache = db, cache if cache is not None else redis
+    def _query(self, category=None):
+        q = select(MenuItem).order_by(MenuItem.id)
+        if category is not None: q = q.where(MenuItem.category_id == category)
+        return [serialize(x) for x in self.db.scalars(q)]
+    def get_all(self, category=None):
+        if os.getenv(&quot;CACHE_ENABLED&quot;, &quot;1&quot;) == &quot;0&quot;: return self._query(category)
+        key = &quot;menu:all&quot; if category is None else f&quot;menu:category:{category}&quot;
+        try:
+            cached = self.cache.get(key)
+            if cached is not None: return json.loads(cached)
+            # Same lock used by writers: an old reader cannot repopulate after invalidation.
+            with self.cache.lock(&quot;menu:lock&quot;, timeout=30, blocking_timeout=5):
+                cached = self.cache.get(key)
+                if cached is not None: return json.loads(cached)
+                data = self._query(category)
+                self.cache.setex(key, 300 if category is None else 600, json.dumps(data))
+                return data
+        except LockError:
+            raise Unavailable(&quot;Menu is being refreshed, retry shortly&quot;)
+        except RedisError:
+            log.warning(&quot;Redis unavailable; menu read falls back to DB&quot;)
+            return self._query(category)
+    def get(self, item_id):
+        x = self.db.get(MenuItem, item_id)
+        if x is None: raise NotFound(&quot;Menu item not found&quot;)
+        return serialize(x)
+    def save(self, data, item_id=None):
+        # Fail closed for menu writes while cache is unreachable: do not leave stale keys.
+        try:
+            with self.cache.lock(&quot;menu:lock&quot;, timeout=30, blocking_timeout=5):
+                x = self.db.get(MenuItem, item_id) if item_id else MenuItem()
+                if x is None: raise NotFound(&quot;Menu item not found&quot;)
+                old_category = x.category_id
+                for key, value in data.items(): setattr(x, key, value)
+                self.db.add(x)
+                self.db.commit()
+                keys = [&quot;menu:all&quot;, f&quot;menu:category:{x.category_id}&quot;]
+                if old_category is not None: keys.append(f&quot;menu:category:{old_category}&quot;)
+                self.cache.delete(*keys)
+                return serialize(x)
+        except (RedisError, LockError):
+            raise Unavailable(&quot;Menu cache unavailable; read back item before retrying write&quot;)
+</code></pre><h2>app/modules/menu/router.py</h2><p>Модуль приложения: router принимает HTTP, service проверяет правила, repository обращается к внешним системам.</p><pre><code>from fastapi import APIRouter, Depends
+from app.database import get_db
+from app.schemas import ItemWrite
+from app.core.dependencies import require_role
+from .repository import MenuRepository
+from .service import MenuService
+router = APIRouter(prefix=&quot;/menu&quot;, tags=[&quot;menu&quot;])
+def service(db=Depends(get_db)): return MenuService(MenuRepository(db))
+@router.get(&quot;/items&quot;)
+def items(s=Depends(service)): return s.all()
+@router.get(&quot;/items/{item_id}&quot;)
+def item(item_id: int, s=Depends(service)): return s.get(item_id)
+@router.get(&quot;/categories/{category_id}&quot;)
+def category(category_id: int, s=Depends(service)): return s.all(category_id)
+@router.post(&quot;/items&quot;, status_code=201)
+def create(p: ItemWrite, user=Depends(require_role(&quot;admin&quot;, &quot;cook&quot;)), s=Depends(service)):
+    return s.save(p.model_dump())
+@router.put(&quot;/items/{item_id}&quot;)
+def update(item_id: int, p: ItemWrite, user=Depends(require_role(&quot;admin&quot;, &quot;cook&quot;)), s=Depends(service)):
+    return s.save(p.model_dump(), item_id)
+</code></pre><h2>app/modules/menu/service.py</h2><p>Модуль приложения: router принимает HTTP, service проверяет правила, repository обращается к внешним системам.</p><pre><code>from typing import Protocol
+from decimal import Decimal
+from app.core.errors import DomainError
+class MenuPort(Protocol):
+    def get_all(self, category=None): ...
+    def get(self, item_id): ...
+    def save(self, data, item_id=None): ...
+class MenuService:
+    def __init__(self, repository: MenuPort): self.repository = repository
+    def all(self, category=None): return self.repository.get_all(category)
+    def get(self, item_id): return self.repository.get(item_id)
+    def save(self, data, item_id=None):
+        if Decimal(data[&quot;price&quot;]) &lt;= 0: raise DomainError(&quot;Price must be positive&quot;)
+        return self.repository.save(data, item_id)
+</code></pre><h2>app/modules/orders/repository.py</h2><p>SQL-реализация порта заказов. Блокировка пользователя сериализует списания в PostgreSQL; ошибки откатывают транзакцию.</p><pre><code>from contextlib import contextmanager
+from uuid import uuid4
+from sqlalchemy import select
+from app.models import Order, User, MenuItem, Outbox
+class OrderRepository:
+    def __init__(self, db): self.db = db
+    @contextmanager
+    def transaction(self):
+        try:
+            yield
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+    def user(self, uid):
+        return self.db.scalar(select(User).where(User.id == uid).with_for_update().execution_options(populate_existing=True))
+    def item(self, iid): return self.db.get(MenuItem, iid)
+    def order(self, oid):
+        return self.db.scalar(select(Order).where(Order.id == oid).with_for_update())
+    def create(self, **data):
+        x = Order(**data); self.db.add(x); self.db.flush(); return x
+    def emit(self, topic, data):
+        eid = str(uuid4())
+        self.db.add(Outbox(id=eid, topic=topic, payload={&quot;event_id&quot;: eid, &quot;type&quot;: topic, **data}))
+</code></pre><h2>app/modules/orders/router.py</h2><p>Модуль приложения: router принимает HTTP, service проверяет правила, repository обращается к внешним системам.</p><pre><code>from fastapi import APIRouter, Depends
+from sqlalchemy import select
+from app.database import get_db
+from app.models import KitchenOrder
+from app.schemas import OrderCreate
+from app.core.dependencies import get_current_user, require_role
+from .repository import OrderRepository
+from .service import OrderService
+router = APIRouter()
+def service(db=Depends(get_db)): return OrderService(OrderRepository(db))
+@router.post(&quot;/orders/create&quot;)
+def create(p: OrderCreate, u=Depends(get_current_user), s=Depends(service)):
+    return {&quot;status&quot;: &quot;success&quot;, &quot;order_id&quot;: s.create_order(u.id, p.item_id, p.quantity)}
+@router.post(&quot;/orders/{order_id}/pay&quot;)
+def pay(order_id: int, u=Depends(get_current_user), s=Depends(service)):
+    s.pay(order_id, u); return {&quot;status&quot;: &quot;paid&quot;}
+@router.post(&quot;/orders/{order_id}/cancel&quot;)
+def cancel(order_id: int, u=Depends(get_current_user), s=Depends(service)):
+    s.cancel(order_id, u); return {&quot;status&quot;: &quot;cancelled&quot;}
+@router.get(&quot;/kitchen/orders&quot;)
+def kitchen(u=Depends(require_role(&quot;admin&quot;, &quot;cook&quot;)), db=Depends(get_db)):
+    return [{&quot;order_id&quot;: x.order_id, &quot;status&quot;: x.status} for x in db.scalars(select(KitchenOrder))]
+</code></pre><h2>app/modules/orders/service.py</h2><p>Бизнес-сценарии заказа. Транзакция объединяет списание, запись заказа и outbox. Повторная оплата/отмена проверяют статус.</p><pre><code>from typing import Protocol
+from app.core.errors import DomainError, NotFound, Forbidden, Conflict
+class OrdersPort(Protocol):
+    def transaction(self): ...
+    def user(self, uid): ...
+    def item(self, iid): ...
+    def order(self, oid): ...
+    def create(self, **data): ...
+    def emit(self, topic, data): ...
+class OrderService:
+    def __init__(self, repository: OrdersPort): self.repository = repository
+    def create_order(self, user_id, item_id, quantity):
+        if quantity &lt;= 0: raise DomainError(&quot;Quantity must be positive&quot;)
+        r = self.repository
+        with r.transaction():
+            user, item = r.user(user_id), r.item(item_id)
+            if not user or not item: raise NotFound(&quot;User or dish not found&quot;)
+            if not item.is_available: raise DomainError(&quot;Dish unavailable&quot;)
+            total = item.price * quantity
+            if user.balance &lt; total: raise DomainError(&quot;Insufficient balance&quot;)
+            user.balance -= total
+            order = r.create(user_id=user.id, item_id=item.id, quantity=quantity, total=total, status=&quot;processing&quot;)
+            r.emit(&quot;order.created&quot;, {&quot;order_id&quot;: order.id, &quot;user_id&quot;: user.id, &quot;total&quot;: str(total)})
+            return order.id
+    def owned(self, order, actor):
+        if order is None: raise NotFound(&quot;Order not found&quot;)
+        if order.user_id != actor.id and actor.role != &quot;admin&quot;: raise Forbidden(&quot;Another user&#x27;s order&quot;)
+    def pay(self, order_id, actor):
+        r = self.repository
+        with r.transaction():
+            order = r.order(order_id); self.owned(order, actor)
+            if order.status == &quot;paid&quot;: return
+            if order.status != &quot;processing&quot;: raise Conflict(&quot;Order cannot be paid&quot;)
+            # Funds were reserved/debited at create. Do not debit them a second time.
+            order.status = &quot;paid&quot;
+            r.emit(&quot;order.paid&quot;, {&quot;order_id&quot;: order.id, &quot;user_id&quot;: order.user_id, &quot;total&quot;: str(order.total)})
+    def cancel(self, order_id, actor):
+        r = self.repository
+        with r.transaction():
+            order = r.order(order_id); self.owned(order, actor)
+            if order.status == &quot;cancelled&quot;: return
+            if order.status != &quot;processing&quot;: raise Conflict(&quot;Only unconfirmed orders can be cancelled&quot;)
+            r.user(order.user_id).balance += order.total
+            order.status = &quot;cancelled&quot;
+            r.emit(&quot;order.cancelled&quot;, {&quot;order_id&quot;: order.id})
+</code></pre><h2>app/modules/users/repository.py</h2><p>Модуль приложения: router принимает HTTP, service проверяет правила, repository обращается к внешним системам.</p><pre><code>from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from app.models import User
+from app.core.errors import Conflict
+class UserRepository:
+    def __init__(self, db): self.db = db
+    def by_email(self, email):
+        return self.db.scalar(select(User).where(User.email == email))
+    def create(self, name, email, hashed):
+        user = User(name=name, email=email, password_hash=hashed, role=&quot;student&quot;, balance=0)
+        self.db.add(user)
+        try: self.db.commit()
+        except IntegrityError:
+            self.db.rollback()
+            raise Conflict(&quot;Email already registered&quot;)
+        return user
+</code></pre><h2>app/modules/users/router.py</h2><p>Модуль приложения: router принимает HTTP, service проверяет правила, repository обращается к внешним системам.</p><pre><code>from fastapi import APIRouter, Depends, Request, HTTPException
+from fastapi.security import OAuth2PasswordRequestForm
+from app.database import get_db
+from app.schemas import Register
+from app.core.dependencies import get_current_user
+from app.core.security import hash_password, verify_password, token
+from app.core.rate_limit import check_login
+from .repository import UserRepository
+from .service import UserService
+router = APIRouter()
+def public(user):
+    return {&quot;id&quot;: user.id, &quot;name&quot;: user.name, &quot;email&quot;: user.email,
+            &quot;role&quot;: user.role, &quot;balance&quot;: str(user.balance)}
+@router.post(&quot;/users/register&quot;, status_code=201)
+def register(p: Register, db=Depends(get_db)):
+    return public(UserService(UserRepository(db), hash_password).register(p.name, str(p.email), p.password))
+@router.post(&quot;/auth/login&quot;)
+def login(request: Request, form: OAuth2PasswordRequestForm = Depends(), db=Depends(get_db)):
+    check_login(request.client.host if request.client else &quot;unknown&quot;, form.username)
+    user = UserRepository(db).by_email(form.username.lower())
+    if not user or not verify_password(form.password, user.password_hash):
+        raise HTTPException(401, &quot;Invalid credentials&quot;)
+    return {&quot;access_token&quot;: token(user.id), &quot;token_type&quot;: &quot;bearer&quot;}
+@router.get(&quot;/users/me&quot;)
+def me(user=Depends(get_current_user)):
+    return public(user)
+</code></pre><h2>app/modules/users/service.py</h2><p>Модуль приложения: router принимает HTTP, service проверяет правила, repository обращается к внешним системам.</p><pre><code>from typing import Protocol
+from app.core.errors import Conflict
+class UsersPort(Protocol):
+    def by_email(self, email): ...
+    def create(self, name, email, hashed): ...
+class UserService:
+    def __init__(self, repository: UsersPort, hasher):
+        self.repository, self.hasher = repository, hasher
+    def register(self, name, email, password):
+        email = email.lower()
+        if self.repository.by_email(email):
+            raise Conflict(&quot;Email already registered&quot;)
+        return self.repository.create(name, email, self.hasher(password))
+</code></pre><h2>app/schemas.py</h2><p>Техническая валидация запросов. Запрещён user_id в заказе и повышение роли через регистрацию.</p><pre><code>from decimal import Decimal
+from pydantic import BaseModel, EmailStr, Field, ConfigDict, field_validator
+class Register(BaseModel):
+    model_config = ConfigDict(extra=&quot;forbid&quot;)
+    name: str = Field(min_length=1, max_length=100)
+    email: EmailStr
+    password: str = Field(min_length=8, max_length=72)
+    @field_validator(&quot;password&quot;)
+    @classmethod
+    def password_bytes(cls, v):
+        if len(v.encode()) &gt; 72:
+            raise ValueError(&quot;Maximum 72 UTF-8 bytes&quot;)
+        return v
+class ItemWrite(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    price: Decimal = Field(gt=0, max_digits=12, decimal_places=2)
+    category_id: int = Field(default=1, gt=0)
+    is_available: bool = True
+class OrderCreate(BaseModel):
+    model_config = ConfigDict(extra=&quot;forbid&quot;)
+    item_id: int = Field(gt=0)
+    quantity: int = Field(gt=0, le=100)
+class Assign(BaseModel):
+    order_id: int = Field(gt=0)
+    courier_id: int = Field(gt=0)
+</code></pre><h2>app/tasks/receipts.py</h2><p>Обработка вне HTTP-запроса: локальный PDF/уведомления, повторные попытки и периодическая очистка.</p><pre><code>import json
+import os
+import tempfile
+from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from sqlalchemy import delete
+from reportlab.pdfgen import canvas
+from app.core.celery_app import celery_app
+from app.core.redis import redis
+from app.database import SessionLocal
+from app.models import TaskLog, Order
+ARTIFACTS = Path(os.getenv(&quot;ARTIFACTS_DIR&quot;, &quot;artifacts&quot;))
+def write_receipt(order_id):
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    key = f&quot;receipt:{order_id}&quot;
+    # Shared lock serializes duplicate executions; final files have deterministic names.
+    with redis.lock(key + &quot;:lock&quot;, timeout=120, blocking_timeout=5):
+        with SessionLocal() as db:
+            if db.get(TaskLog, key): return &quot;already_done&quot;
+            order = db.get(Order, order_id)
+            if not order: raise ValueError(&quot;Order not found&quot;)
+            if os.getenv(&quot;DEMO_FAIL_ORDER_ID&quot;) == str(order_id): raise OSError(&quot;Simulated provider failure&quot;)
+            fd, temporary = tempfile.mkstemp(suffix=&quot;.pdf&quot;, dir=ARTIFACTS)
+            os.close(fd)
+            try:
+                c = canvas.Canvas(temporary)
+                c.drawString(60, 780, f&quot;Sirius.Food - Receipt #{order_id}&quot;)
+                c.drawString(60, 750, f&quot;Total: {order.total} RUB&quot;)
+                c.save(); os.replace(temporary, ARTIFACTS / f&quot;receipt-{order_id}.pdf&quot;)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+            # Local provider emulator: idempotent by order ID, no real SMS/email is sent.
+            for channel in [&quot;email&quot;, &quot;sms&quot;]:
+                (ARTIFACTS / f&quot;{channel}-{order_id}.json&quot;).write_text(json.dumps({
+                    &quot;idempotency_key&quot;: f&quot;{channel}:{order_id}&quot;, &quot;order_id&quot;: order_id,
+                    &quot;message&quot;: &quot;Order accepted&quot;, &quot;provider&quot;: &quot;local-emulator&quot;}))
+            db.add(TaskLog(key=key)); db.commit()
+    return &quot;done&quot;
+@celery_app.task(bind=True, max_retries=3, name=&quot;app.tasks.receipts.receipt&quot;)
+def receipt(self, order_id):
+    try: return write_receipt(order_id)
+    except Exception as exc:
+        if self.request.retries &gt;= self.max_retries:
+            # Explicit application DLQ in Redis; this is not RabbitMQ&#x27;s dead-letter mechanism.
+            redis.lpush(&quot;dlq&quot;, json.dumps({&quot;task&quot;: &quot;receipt&quot;, &quot;order_id&quot;: order_id, &quot;error&quot;: str(exc)}))
+            raise
+        raise self.retry(exc=exc, countdown=2 ** self.request.retries)
+@celery_app.task(name=&quot;app.tasks.receipts.cleanup&quot;)
+def cleanup():
+    with SessionLocal.begin() as db:
+        result = db.execute(delete(TaskLog).where(TaskLog.created_at &lt; datetime.now(timezone.utc) - timedelta(days=30)))
+        return result.rowcount
+</code></pre><h2>app/workers/consumer.py</h2><p>Два подписчика используют общий транспортный цикл. Схема события проверяется до бизнес-обработки, ack следует после commit.</p><pre><code>import asyncio
+import json
+import logging
+import sys
+from sqlalchemy.exc import IntegrityError
+from app.core.rabbitmq import connect, topology
+from app.database import SessionLocal
+from app.models import ProcessedEvent, KitchenOrder
+log = logging.getLogger(__name__)
+def validate(body):
+    event = json.loads(body)
+    if not isinstance(event, dict): raise ValueError(&quot;Object required&quot;)
+    if not isinstance(event.get(&quot;event_id&quot;), str) or not event[&quot;event_id&quot;]: raise ValueError(&quot;event_id required&quot;)
+    if type(event.get(&quot;order_id&quot;)) is not int or event[&quot;order_id&quot;] &lt;= 0: raise ValueError(&quot;Positive order_id required&quot;)
+    if event.get(&quot;type&quot;) != &quot;order.paid&quot;: raise ValueError(&quot;Unexpected event type&quot;)
+    return event
+def kitchen(event):
+    with SessionLocal.begin() as db:
+        key = &quot;kitchen:&quot; + event[&quot;event_id&quot;]
+        if db.get(ProcessedEvent, key): return
+        if not db.get(KitchenOrder, event[&quot;order_id&quot;]): db.add(KitchenOrder(order_id=event[&quot;order_id&quot;]))
+        db.add(ProcessedEvent(key=key))
+async def run(name):
+    if name not in [&quot;kitchen&quot;, &quot;delivery&quot;]: raise ValueError(&quot;Unknown consumer&quot;)
+    if name == &quot;delivery&quot;:
+        from delivery.store import initialize, accept_event
+        initialize()
+    handler = kitchen if name == &quot;kitchen&quot; else accept_event
+    connection = await connect()
+    async with connection:
+        channel = await connection.channel()
+        await channel.set_qos(prefetch_count=1)
+        _, queues = await topology(channel)
+        async with queues[name].iterator() as messages:
+            async for message in messages:
+                try:
+                    event = validate(message.body)
+                except (ValueError, TypeError):
+                    await message.reject(requeue=False); continue
+                # Finite local retry; poison messages go to DLQ after three failures.
+                for attempt in range(3):
+                    try:
+                        await asyncio.to_thread(handler, event)
+                        await message.ack(); break
+                    except Exception:
+                        log.exception(&quot;Consumer attempt failed&quot;)
+                        if attempt == 2: await message.reject(requeue=False)
+                        else: await asyncio.sleep(2 ** attempt)
+if __name__ == &quot;__main__&quot;: asyncio.run(run(sys.argv[1]))
+</code></pre><h2>app/workers/outbox.py</h2><p>Publisher восстанавливает отправку по неопубликованным строкам. Подтверждение брокера предшествует published=true; повторная отправка допустима.</p><pre><code>import asyncio
+import json
+import logging
+import aio_pika
+from sqlalchemy import select
+from app.core.rabbitmq import connect, topology
+from app.database import SessionLocal
+from app.models import Outbox
+from app.tasks.receipts import receipt
+log = logging.getLogger(__name__)
+async def run():
+    while True:
+        try:
+            connection = await connect()
+            async with connection:
+                channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
+                exchange, _ = await topology(channel)
+                while True:
+                    with SessionLocal.begin() as db:
+                        rows = list(db.scalars(select(Outbox).where(Outbox.published.is_(False))
+                            .order_by(Outbox.created_at).limit(50).with_for_update(skip_locked=True)))
+                        for row in rows:
+                            if row.topic == &quot;order.created&quot;:
+                                receipt.apply_async(args=[row.payload[&quot;order_id&quot;]], task_id=row.id)
+                            else:
+                                await exchange.publish(aio_pika.Message(
+                                    body=json.dumps(row.payload).encode(), message_id=row.id,
+                                    content_type=&quot;application/json&quot;, delivery_mode=aio_pika.DeliveryMode.PERSISTENT),
+                                    routing_key=row.topic, mandatory=True, timeout=5)
+                            row.published = True
+                    await asyncio.sleep(1)
+        except Exception:
+            log.exception(&quot;Outbox publication failed; pending rows retained&quot;)
+            await asyncio.sleep(3)
+if __name__ == &quot;__main__&quot;: asyncio.run(run())
+</code></pre><h2>compose.yaml</h2><p>Учебный стенд из независимых процессов; БД доставки отделена от основной. Данные сохраняются в named volumes.</p><pre><code>x-backend: &amp;backend
+  build: .
+  env_file: .env
+  environment: &amp;env
+    DATABASE_URL: postgresql+psycopg2://sirius:${POSTGRES_PASSWORD}@db:5432/sirius
+    REDIS_URL: redis://redis:6379/0
+    RABBITMQ_URL: amqp://sirius:${RABBIT_PASSWORD}@rabbitmq:5672/
+    DELIVERY_ADDRESS: delivery:50051
+    DELIVERY_DATABASE_URL: postgresql+psycopg2://sirius:${POSTGRES_PASSWORD}@delivery-db:5432/delivery
+    ARTIFACTS_DIR: /artifacts
+    CACHE_ENABLED: ${CACHE_ENABLED:-1}
+  volumes: [&quot;receipts:/artifacts&quot;]
+  depends_on:
+    db: {condition: service_healthy}
+    redis: {condition: service_healthy}
+    rabbitmq: {condition: service_healthy}
+    delivery-db: {condition: service_healthy}
+services:
+  db:
+    image: postgres:16-alpine
+    environment: {POSTGRES_DB: sirius, POSTGRES_USER: sirius, POSTGRES_PASSWORD: &quot;${POSTGRES_PASSWORD}&quot;}
+    volumes: [&quot;dbdata:/var/lib/postgresql/data&quot;]
+    healthcheck: {test: [CMD-SHELL, &quot;pg_isready -U sirius&quot;], interval: 3s, timeout: 3s, retries: 30}
+  delivery-db:
+    image: postgres:16-alpine
+    environment: {POSTGRES_DB: delivery, POSTGRES_USER: sirius, POSTGRES_PASSWORD: &quot;${POSTGRES_PASSWORD}&quot;}
+    volumes: [&quot;deliverydata:/var/lib/postgresql/data&quot;]
+    healthcheck: {test: [CMD-SHELL, &quot;pg_isready -U sirius -d delivery&quot;], interval: 3s, timeout: 3s, retries: 30}
+  redis:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, &quot;yes&quot;]
+    volumes: [&quot;redisdata:/data&quot;]
+    healthcheck: {test: [CMD, redis-cli, ping], interval: 3s, timeout: 3s, retries: 30}
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment: {RABBITMQ_DEFAULT_USER: sirius, RABBITMQ_DEFAULT_PASS: &quot;${RABBIT_PASSWORD}&quot;}
+    ports: [&quot;127.0.0.1:15672:15672&quot;]
+    volumes: [&quot;rabbitdata:/var/lib/rabbitmq&quot;]
+    healthcheck: {test: [CMD, rabbitmq-diagnostics, -q, ping], interval: 5s, timeout: 5s, retries: 30}
+  api:
+    &lt;&lt;: *backend
+    ports: [&quot;127.0.0.1:8000:8000&quot;]
+  delivery:
+    &lt;&lt;: *backend
+    command: python delivery_server.py
+    ports: [&quot;127.0.0.1:50051:50051&quot;]
+  celery:
+    &lt;&lt;: *backend
+    command: celery -A app.core.celery_app:celery_app worker --loglevel=info
+  beat:
+    &lt;&lt;: *backend
+    command: celery -A app.core.celery_app:celery_app beat --loglevel=info
+  flower:
+    &lt;&lt;: *backend
+    command: celery -A app.core.celery_app:celery_app flower --port=5555
+    ports: [&quot;127.0.0.1:5555:5555&quot;]
+  outbox:
+    &lt;&lt;: *backend
+    command: python -m app.workers.outbox
+  kitchen:
+    &lt;&lt;: *backend
+    command: python -m app.workers.consumer kitchen
+  delivery-consumer:
+    &lt;&lt;: *backend
+    command: python -m app.workers.consumer delivery
+  frontend:
+    build: ./frontend
+    environment:
+      API_URL: http://api:8000
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    ports: [&quot;127.0.0.1:3000:3000&quot;]
+    depends_on: [api]
+volumes:
+  dbdata:
+  deliverydata:
+  redisdata:
+  rabbitdata:
+  receipts:
+</code></pre><h2>delivery/store.py</h2><p>Собственная модель и БД микросервиса. Импорта таблиц монолита здесь нет.</p><pre><code>import os
+from sqlalchemy import create_engine, Column, Integer, String, select
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
+class Base(DeclarativeBase): pass
+class Delivery(Base):
+    __tablename__ = &quot;deliveries&quot;
+    id = Column(Integer, primary_key=True)
+    order_id = Column(Integer, unique=True, nullable=False)
+    courier_id = Column(Integer, nullable=True)
+    status = Column(String, nullable=False, default=&quot;pending&quot;)
+class Seen(Base):
+    __tablename__ = &quot;seen_events&quot;
+    event_id = Column(String, primary_key=True)
+url = os.getenv(&quot;DELIVERY_DATABASE_URL&quot;, &quot;sqlite:///./delivery.db&quot;)
+engine = create_engine(url, connect_args={&quot;check_same_thread&quot;: False} if url.startswith(&quot;sqlite&quot;) else {})
+Session = sessionmaker(engine, expire_on_commit=False)
+def initialize(): Base.metadata.create_all(engine)
+def accept_event(event):
+    # Separate delivery DB. An unassigned delivery can be assigned later through gRPC.
+    with Session.begin() as db:
+        if db.get(Seen, event[&quot;event_id&quot;]): return
+        if not db.scalar(select(Delivery).where(Delivery.order_id == event[&quot;order_id&quot;])):
+            db.add(Delivery(order_id=event[&quot;order_id&quot;], status=&quot;pending&quot;))
+        db.add(Seen(event_id=event[&quot;event_id&quot;]))
+</code></pre><h2>delivery_server.py</h2><p>Реальный gRPC-сервер с проверкой служебного токена, unary-операциями и учебным server streaming.</p><pre><code>import os
+import time
+import hmac
+from concurrent import futures
+import grpc
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+import delivery_pb2 as pb
+import delivery_pb2_grpc as rpc
+from delivery.store import Delivery, Session, initialize
+SECRET = os.environ[&quot;SERVICE_TOKEN&quot;]
+class Server(rpc.DeliveryServiceServicer):
+    def authorize(self, context):
+        supplied = dict(context.invocation_metadata()).get(&quot;x-service-token&quot;, &quot;&quot;)
+        if not hmac.compare_digest(supplied, SECRET): context.abort(grpc.StatusCode.UNAUTHENTICATED, &quot;Invalid service token&quot;)
+    def AssignCourier(self, request, context):
+        self.authorize(context)
+        if request.order_id &lt;= 0 or request.courier_id &lt;= 0: context.abort(grpc.StatusCode.INVALID_ARGUMENT, &quot;Positive IDs required&quot;)
+        try:
+            with Session.begin() as db:
+                row = db.scalar(select(Delivery).where(Delivery.order_id == request.order_id).with_for_update())
+                if not row:
+                    row = Delivery(order_id=request.order_id); db.add(row)
+                if row.courier_id and row.courier_id != request.courier_id:
+                    context.abort(grpc.StatusCode.ALREADY_EXISTS, &quot;Courier already assigned&quot;)
+                if row.status != &quot;delivered&quot;: row.status = &quot;in_progress&quot;
+                row.courier_id = request.courier_id
+                db.flush()
+                response = pb.AssignCourierResponse(delivery_id=row.id, status=row.status)
+            return response
+        except IntegrityError:
+            context.abort(grpc.StatusCode.ABORTED, &quot;Concurrent assignment; retry&quot;)
+    def GetDelivery(self, request, context):
+        self.authorize(context)
+        with Session() as db:
+            row = db.scalar(select(Delivery).where(Delivery.order_id == request.order_id))
+            if not row: context.abort(grpc.StatusCode.NOT_FOUND, &quot;Delivery not found&quot;)
+            return pb.GetDeliveryResponse(id=row.id, status=row.status, courier_id=row.courier_id or 0)
+    def CompleteDelivery(self, request, context):
+        self.authorize(context)
+        with Session.begin() as db:
+            row = db.scalar(select(Delivery).where(Delivery.id == request.delivery_id).with_for_update())
+            if not row: context.abort(grpc.StatusCode.NOT_FOUND, &quot;Delivery not found&quot;)
+            if not row.courier_id: context.abort(grpc.StatusCode.FAILED_PRECONDITION, &quot;Assign a courier first&quot;)
+            row.status = &quot;delivered&quot;
+        return pb.CompleteDeliveryResponse(status=&quot;delivered&quot;)
+    def TrackDelivery(self, request, context):
+        self.authorize(context)
+        # Educational simulation requested in work 6, not actual GPS tracking.
+        self.GetDelivery(pb.GetDeliveryRequest(order_id=request.order_id), context)
+        for status in [&quot;in_progress&quot;, &quot;on_the_way&quot;, &quot;delivered&quot;]:
+            if not context.is_active(): return
+            yield pb.DeliveryStatus(status=status)
+            time.sleep(2)
+def main():
+    initialize()
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
+    rpc.add_DeliveryServiceServicer_to_server(Server(), server)
+    server.add_insecure_port(&quot;[::]:50051&quot;)
+    server.start(); print(&quot;Delivery gRPC listening on 50051&quot;, flush=True)
+    server.wait_for_termination()
+if __name__ == &quot;__main__&quot;: main()
+</code></pre><h2>frontend/.dockerignore</h2><p>Настройка frontend и компонент карточки блюда.</p><pre><code>node_modules
+.next
+.env.local
+</code></pre><h2>frontend/Dockerfile</h2><p>Настройка frontend и компонент карточки блюда.</p><pre><code>FROM node:22-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+ENV NEXT_TELEMETRY_DISABLED=1
+RUN npm run build
+EXPOSE 3000
+CMD [&quot;npm&quot;, &quot;start&quot;]
+</code></pre><h2>frontend/next-env.d.ts</h2><p>Настройка frontend и компонент карточки блюда.</p><pre><code>/// &lt;reference types=&quot;next&quot; /&gt;
+/// &lt;reference types=&quot;next/image-types/global&quot; /&gt;
+import &quot;./.next/types/routes.d.ts&quot;;
+import &quot;./.next/types/root-params.d.ts&quot;;
+
+// NOTE: This file should not be edited
+// see https://nextjs.org/docs/app/api-reference/config/typescript for more information.
+</code></pre><h2>frontend/next.config.mjs</h2><p>Настройка frontend и компонент карточки блюда.</p><pre><code>export default {async rewrites(){return [{source:&#x27;/menu-isr&#x27;,destination:&#x27;/isr/menu&#x27;}];}};
+</code></pre><h2>frontend/package.json</h2><p>Настройка frontend и компонент карточки блюда.</p><pre><code>{&quot;name&quot;:&quot;sirius-food-frontend&quot;,&quot;private&quot;:true,&quot;version&quot;:&quot;1.0.0&quot;,&quot;scripts&quot;:{&quot;dev&quot;:&quot;next dev --hostname 0.0.0.0&quot;,&quot;build&quot;:&quot;next build --webpack&quot;,&quot;start&quot;:&quot;next start --hostname 0.0.0.0&quot;,&quot;typecheck&quot;:&quot;tsc --noEmit&quot;},&quot;dependencies&quot;:{&quot;next&quot;:&quot;^16.0.0&quot;,&quot;react&quot;:&quot;^19.2.0&quot;,&quot;react-dom&quot;:&quot;^19.2.0&quot;},&quot;devDependencies&quot;:{&quot;typescript&quot;:&quot;^5.9.0&quot;,&quot;@types/node&quot;:&quot;^22.0.0&quot;,&quot;@types/react&quot;:&quot;^19.0.0&quot;,&quot;@types/react-dom&quot;:&quot;^19.0.0&quot;,&quot;tailwindcss&quot;:&quot;^4.1.0&quot;,&quot;@tailwindcss/postcss&quot;:&quot;^4.1.0&quot;}}
+</code></pre><h2>frontend/postcss.config.mjs</h2><p>Настройка frontend и компонент карточки блюда.</p><pre><code>export default { plugins: { &quot;@tailwindcss/postcss&quot;: {} } };
+</code></pre><h2>frontend/src/app/globals.css</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>@import &quot;tailwindcss&quot;;
+body { background: #f7f5ef; color: #17332b; font-family: Arial, sans-serif; }
+main { max-width: 1000px; margin: 0 auto; padding: 3rem 1.5rem; }
+h1 { font-size: 2.5rem; font-weight: 700; margin-bottom: 1.5rem; }
+a { text-decoration: underline; }
+button { background:#17332b; color:white; padding:.8rem 1.2rem; border-radius:.5rem; }
+</code></pre><h2>frontend/src/app/isr/[view]/page.tsx</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>import {getMenuItems} from &#x27;@/lib/api&#x27;;
+import DishCard from &#x27;@/components/DishCard&#x27;;
+export const revalidate=60;
+// Dynamic rendering on first request allows the Docker image to build without an API.
+// This parameterized sibling is exposed through the rewrite in next.config.mjs.
+export default async function Page(){
+ const items=await getMenuItems(true);
+ return &lt;main&gt;&lt;h1&gt;Меню · ISR&lt;/h1&gt;&lt;div className=&quot;grid gap-5 sm:grid-cols-2&quot;&gt;{items.map(item=&gt;&lt;DishCard key={item.id} item={item}/&gt;)}&lt;/div&gt;&lt;/main&gt;;
+}
+
+export function generateStaticParams(){return [];}
+export const dynamicParams=true;
+</code></pre><h2>frontend/src/app/isr/error.tsx</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>&quot;use client&quot;;
+import {useRouter} from &#x27;next/navigation&#x27;;
+import {startTransition} from &#x27;react&#x27;;
+export default function ErrorPage({reset}:{error:Error;reset:()=&gt;void}){
+ const router=useRouter();
+ return &lt;main&gt;&lt;h1&gt;Меню временно недоступно&lt;/h1&gt;&lt;p className=&quot;mb-5&quot;&gt;Проверьте соединение и повторите попытку.&lt;/p&gt;&lt;button onClick={()=&gt;startTransition(()=&gt;{router.refresh();reset();})}&gt;Попробовать снова&lt;/button&gt;&lt;/main&gt;;
+}
+</code></pre><h2>frontend/src/app/isr/loading.tsx</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>export default function Loading(){return &lt;main&gt;&lt;p role=&quot;status&quot;&gt;Загружаем меню…&lt;/p&gt;&lt;/main&gt;;}
+</code></pre><h2>frontend/src/app/layout.tsx</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>import type {Metadata} from &#x27;next&#x27;;
+import Link from &#x27;next/link&#x27;;
+import &#x27;./globals.css&#x27;;
+export const metadata:Metadata = {title:{default:&#x27;Сириус.Еда&#x27;,template:&#x27;%s | Сириус.Еда&#x27;},description:&#x27;Меню студенческой столовой&#x27;};
+export default function RootLayout({children}:{children:React.ReactNode}) {
+ return &lt;html lang=&quot;ru&quot;&gt;&lt;body&gt;&lt;nav className=&quot;flex gap-5 p-5 bg-white&quot;&gt;&lt;Link href=&quot;/menu&quot;&gt;Меню&lt;/Link&gt;&lt;Link href=&quot;/menu-isr&quot;&gt;ISR&lt;/Link&gt;&lt;Link href=&quot;/menu-csr&quot;&gt;CSR&lt;/Link&gt;&lt;/nav&gt;{children}&lt;/body&gt;&lt;/html&gt;;
+}
+</code></pre><h2>frontend/src/app/menu/[id]/page.tsx</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>import type {Metadata} from &#x27;next&#x27;;
+import {notFound} from &#x27;next/navigation&#x27;;
+import {getMenuItem,formatPrice} from &#x27;@/lib/api&#x27;;
+type Props={params:Promise&lt;{id:string}&gt;};
+export async function generateMetadata({params}:Props):Promise&lt;Metadata&gt;{
+ const {id}=await params; const item=await getMenuItem(id);
+ if(!item)return {title:&#x27;Блюдо не найдено&#x27;};
+ return {title:item.name,description:`${item.name} — ${formatPrice(item.price)}`,openGraph:{title:item.name,description:&#x27;Меню Сириус.Еды&#x27;,type:&#x27;website&#x27;}};
+}
+export default async function DishPage({params}:Props){
+ const {id}=await params; const item=await getMenuItem(id);
+ if(!item)notFound();
+ return &lt;main&gt;&lt;h1&gt;{item.name}&lt;/h1&gt;&lt;p className=&quot;text-2xl&quot;&gt;{formatPrice(item.price)}&lt;/p&gt;&lt;p className=&quot;mt-4&quot;&gt;{item.is_available?&#x27;Можно заказать в столовой&#x27;:&#x27;Временно недоступно&#x27;}&lt;/p&gt;&lt;/main&gt;;
+}
+</code></pre><h2>frontend/src/app/menu/error.tsx</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>&quot;use client&quot;;
+import {useRouter} from &#x27;next/navigation&#x27;;
+import {startTransition} from &#x27;react&#x27;;
+export default function ErrorPage({reset}:{error:Error;reset:()=&gt;void}){
+ const router=useRouter();
+ return &lt;main&gt;&lt;h1&gt;Меню временно недоступно&lt;/h1&gt;&lt;p className=&quot;mb-5&quot;&gt;Проверьте соединение и повторите попытку.&lt;/p&gt;&lt;button onClick={()=&gt;startTransition(()=&gt;{router.refresh();reset();})}&gt;Попробовать снова&lt;/button&gt;&lt;/main&gt;;
+}
+</code></pre><h2>frontend/src/app/menu/loading.tsx</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>export default function Loading(){return &lt;main&gt;&lt;p role=&quot;status&quot;&gt;Загружаем меню…&lt;/p&gt;&lt;/main&gt;;}
+</code></pre><h2>frontend/src/app/menu/not-found.tsx</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>export default function NotFound(){return &lt;main&gt;&lt;h1&gt;Блюдо не найдено&lt;/h1&gt;&lt;/main&gt;;}
+</code></pre><h2>frontend/src/app/menu/page.tsx</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>import {getMenuItems} from &#x27;@/lib/api&#x27;;
+import DishCard from &#x27;@/components/DishCard&#x27;;
+export const dynamic = &#x27;force-dynamic&#x27;;
+export const metadata = {title:&#x27;Меню&#x27;, description:&#x27;Свежие блюда и цены студенческой столовой&#x27;};
+export default async function MenuPage(){
+ const items=await getMenuItems();
+ return &lt;main&gt;&lt;h1&gt;Сегодня в меню&lt;/h1&gt;&lt;div className=&quot;grid gap-5 sm:grid-cols-2 lg:grid-cols-3&quot;&gt;{items.map(item=&gt;&lt;DishCard key={item.id} item={item}/&gt;)}&lt;/div&gt;{items.length===0&amp;&amp;&lt;p&gt;Меню пока пусто.&lt;/p&gt;}&lt;/main&gt;;
+}
+</code></pre><h2>frontend/src/app/menu-csr/page.tsx</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>&quot;use client&quot;;
+import {useEffect,useState} from &#x27;react&#x27;;
+import DishCard from &#x27;@/components/DishCard&#x27;;
+import type {MenuItem} from &#x27;@/lib/api&#x27;;
+export default function Page(){
+ const [items,setItems]=useState&lt;MenuItem[]|null&gt;(null);
+ const [error,setError]=useState(false);
+ useEffect(()=&gt;{const controller=new AbortController();
+ fetch(`${process.env.NEXT_PUBLIC_API_URL??&#x27;http://localhost:8000&#x27;}/menu/items`,{cache:&#x27;no-store&#x27;,signal:controller.signal})
+ .then(r=&gt;{if(!r.ok)throw new Error();return r.json();}).then(setItems)
+ .catch(e=&gt;{if(e.name!==&#x27;AbortError&#x27;)setError(true);});return ()=&gt;controller.abort();},[]);
+ return &lt;main&gt;&lt;h1&gt;Меню · CSR&lt;/h1&gt;{error?&lt;p&gt;Не удалось загрузить меню.&lt;/p&gt;:items===null?&lt;p&gt;Загрузка…&lt;/p&gt;:&lt;div className=&quot;grid gap-5 sm:grid-cols-2&quot;&gt;{items.map(item=&gt;&lt;DishCard key={item.id} item={item}/&gt;)}&lt;/div&gt;}&lt;/main&gt;;
+}
+</code></pre><h2>frontend/src/app/page.tsx</h2><p>Страницы и границы Next.js App Router. Server Components загружают данные на сервере; use client используется для интерактивных компонентов.</p><pre><code>import {redirect} from &#x27;next/navigation&#x27;;
+export default function Home(){redirect(&#x27;/menu&#x27;);}
+</code></pre><h2>frontend/src/components/DishCard.tsx</h2><p>Настройка frontend и компонент карточки блюда.</p><pre><code>import Link from &#x27;next/link&#x27;;
+import {MenuItem,formatPrice} from &#x27;@/lib/api&#x27;;
+export default function DishCard({item}:{item:MenuItem}) {
+  return &lt;article className=&quot;rounded-xl bg-white p-6 shadow-sm&quot;&gt;
+    &lt;h2 className=&quot;text-xl font-semibold&quot;&gt;&lt;Link href={`/menu/${item.id}`}&gt;{item.name}&lt;/Link&gt;&lt;/h2&gt;
+    &lt;p className=&quot;mt-3&quot;&gt;{formatPrice(item.price)}&lt;/p&gt;
+    &lt;p className=&quot;mt-2 text-sm&quot;&gt;{item.is_available ? &#x27;Есть в меню&#x27; : &#x27;Временно недоступно&#x27;}&lt;/p&gt;
+  &lt;/article&gt;;
+}
+</code></pre><h2>frontend/src/lib/api.ts</h2><p>REST-клиент и общие типы. Серверный API_URL отделён от браузерного NEXT_PUBLIC_API_URL.</p><pre><code>export type MenuItem = {id:number; name:string; price:string; category_id:number; is_available:boolean};
+const base = process.env.API_URL ?? &#x27;http://127.0.0.1:8000&#x27;;
+export async function getMenuItems(isr = false): Promise&lt;MenuItem[]&gt; {
+  const response = await fetch(`${base}/menu/items`, isr ? {next:{revalidate:60}} : {cache:&#x27;no-store&#x27;});
+  if (!response.ok) throw new Error(&#x27;Не удалось загрузить меню&#x27;);
+  return response.json();
+}
+export async function getMenuItem(id:string): Promise&lt;MenuItem | null&gt; {
+  const response = await fetch(`${base}/menu/items/${encodeURIComponent(id)}`, {cache:&#x27;no-store&#x27;});
+  if(response.status === 404) return null;
+  if(!response.ok) throw new Error(&#x27;Не удалось загрузить блюдо&#x27;);
+  return response.json();
+}
+export function formatPrice(value:string) {
+  return new Intl.NumberFormat(&#x27;ru-RU&#x27;,{style:&#x27;currency&#x27;,currency:&#x27;RUB&#x27;}).format(Number(value));
+}
+</code></pre><h2>frontend/tsconfig.json</h2><p>Настройка frontend и компонент карточки блюда.</p><pre><code>{
+  &quot;compilerOptions&quot;: {
+    &quot;target&quot;: &quot;ES2017&quot;,
+    &quot;lib&quot;: [
+      &quot;dom&quot;,
+      &quot;dom.iterable&quot;,
+      &quot;esnext&quot;
+    ],
+    &quot;allowJs&quot;: true,
+    &quot;skipLibCheck&quot;: true,
+    &quot;strict&quot;: true,
+    &quot;noEmit&quot;: true,
+    &quot;esModuleInterop&quot;: true,
+    &quot;module&quot;: &quot;esnext&quot;,
+    &quot;moduleResolution&quot;: &quot;bundler&quot;,
+    &quot;resolveJsonModule&quot;: true,
+    &quot;isolatedModules&quot;: true,
+    &quot;jsx&quot;: &quot;react-jsx&quot;,
+    &quot;incremental&quot;: true,
+    &quot;plugins&quot;: [
+      {
+        &quot;name&quot;: &quot;next&quot;
+      }
+    ],
+    &quot;paths&quot;: {
+      &quot;@/*&quot;: [
+        &quot;./src/*&quot;
+      ]
+    }
+  },
+  &quot;include&quot;: [
+    &quot;next-env.d.ts&quot;,
+    &quot;**/*.ts&quot;,
+    &quot;**/*.tsx&quot;,
+    &quot;.next/types/**/*.ts&quot;,
+    &quot;.next/dev/types/**/*.ts&quot;
+  ],
+  &quot;exclude&quot;: [
+    &quot;node_modules&quot;
+  ]
+}
+</code></pre><h2>locustfile.py</h2><p>Сценарий чтения меню для сравнительных прогонов с кешем и без него.</p><pre><code>from locust import HttpUser, task, between
+class MenuUser(HttpUser):
+    wait_time = between(0.01, 0.05)
+    @task
+    def menu(self): self.client.get(&quot;/menu/items&quot;)
+</code></pre><h2>proto/delivery.proto</h2><p>Контракт методов и сообщений. Из него генерируются клиентские и серверные Python-классы.</p><pre><code>syntax = &quot;proto3&quot;;
+package delivery;
+service DeliveryService {
+  rpc AssignCourier(AssignCourierRequest) returns (AssignCourierResponse);
+  rpc CompleteDelivery(CompleteDeliveryRequest) returns (CompleteDeliveryResponse);
+  rpc GetDelivery(GetDeliveryRequest) returns (GetDeliveryResponse);
+  rpc TrackDelivery(TrackDeliveryRequest) returns (stream DeliveryStatus);
+}
+message AssignCourierRequest { int32 order_id = 1; int32 courier_id = 2; }
+message AssignCourierResponse { int32 delivery_id = 1; string status = 2; }
+message CompleteDeliveryRequest { int32 delivery_id = 1; }
+message CompleteDeliveryResponse { string status = 1; }
+message GetDeliveryRequest { int32 order_id = 1; }
+message GetDeliveryResponse { int32 id = 1; string status = 2; int32 courier_id = 3; }
+message TrackDeliveryRequest { int32 order_id = 1; }
+message DeliveryStatus { string status = 1; }
+</code></pre><h2>pytest.ini</h2><p>Конфигурация зависимостей, сборки или тестового запуска; используется командами из README.</p><pre><code>[pytest]
+pythonpath = .
+testpaths = tests
+</code></pre><h2>requirements.txt</h2><p>Конфигурация зависимостей, сборки или тестового запуска; используется командами из README.</p><pre><code>fastapi==0.141.1
+uvicorn==0.52.1
+sqlalchemy==2.1.9
+psycopg2-binary==2.9.13
+redis==8.2.0
+celery==5.7.0
+flower==2.2.0
+bcrypt==5.0.0
+PyJWT==2.13.0
+email-validator==2.4.0
+python-multipart==0.0.32
+pydantic-settings==2.15.0
+grpcio==1.85.4
+grpcio-tools==1.85.4
+aio-pika==10.2.3
+reportlab==4.4.9
+pytest==9.2.0
+httpx==0.28.1
+fakeredis[lua]==2.41.0
+locust==2.47.0
+</code></pre><h2>scripts/benchmark.py</h2><p>Команды подготовки, серверного потока и воспроизводимого сравнения времени.</p><pre><code>&quot;&quot;&quot;Run inside the api container: python -m scripts.benchmark --token TOKEN.&quot;&quot;&quot;
+import argparse
+import json
+import statistics
+import time
+import httpx
+from app.tasks.receipts import write_receipt
+p=argparse.ArgumentParser();p.add_argument(&#x27;--token&#x27;,required=True);p.add_argument(&#x27;--base&#x27;,default=&#x27;http://localhost:8000&#x27;);p.add_argument(&#x27;--runs&#x27;,type=int,default=3);a=p.parse_args()
+result={}
+with httpx.Client(base_url=a.base,headers={&#x27;Authorization&#x27;:&#x27;Bearer &#x27;+a.token},timeout=120) as client:
+    for mode in [&#x27;background&#x27;,&#x27;synchronous&#x27;]:
+        times=[]
+        for _ in range(a.runs):
+            start=time.perf_counter()
+            r=client.post(&#x27;/orders/create&#x27;,json={&#x27;item_id&#x27;:1,&#x27;quantity&#x27;:1});r.raise_for_status()
+            if mode==&#x27;synchronous&#x27;:write_receipt(r.json()[&#x27;order_id&#x27;])
+            times.append(round((time.perf_counter()-start)*1000,2))
+        result[mode]={&#x27;milliseconds&#x27;:times,&#x27;median_ms&#x27;:statistics.median(times)}
+print(json.dumps(result,indent=2))
+</code></pre><h2>scripts/init_db.py</h2><p>Команды подготовки, серверного потока и воспроизводимого сравнения времени.</p><pre><code>from app.database import Base, engine
+from app import models
+Base.metadata.create_all(engine)
+print(&quot;Schema ready&quot;)
+</code></pre><h2>scripts/track.py</h2><p>Команды подготовки, серверного потока и воспроизводимого сравнения времени.</p><pre><code>import os, sys
+import grpc
+import delivery_pb2 as pb
+import delivery_pb2_grpc as rpc
+with grpc.insecure_channel(os.getenv(&quot;DELIVERY_ADDRESS&quot;, &quot;localhost:50051&quot;)) as channel:
+    stream = rpc.DeliveryServiceStub(channel).TrackDelivery(
+        pb.TrackDeliveryRequest(order_id=int(sys.argv[1])), timeout=15,
+        metadata=((&quot;x-service-token&quot;, os.environ[&quot;SERVICE_TOKEN&quot;]),))
+    for status in stream: print(status.status)
+</code></pre><h2>seed.py</h2><p>Идемпотентное заполнение демонстрационных пользователей и блюд; пароль берётся из окружения.</p><pre><code>import os
+from decimal import Decimal
+from sqlalchemy import select
+from app.database import SessionLocal, Base, engine
+from app.models import User, MenuItem
+from app.core.security import hash_password
+Base.metadata.create_all(engine)
+with SessionLocal.begin() as db:
+    for role, name in [(&quot;student&quot;, &quot;student&quot;), (&quot;student&quot;, &quot;student2&quot;), (&quot;admin&quot;, &quot;admin&quot;), (&quot;cook&quot;, &quot;cook&quot;), (&quot;courier&quot;, &quot;courier&quot;)]:
+        email = name + &quot;@example.com&quot;
+        if not db.scalar(select(User).where(User.email == email)):
+            db.add(User(name=name, email=email, role=role, balance=Decimal(&quot;5000.00&quot;),
+                        password_hash=hash_password(os.environ[&quot;SEED_PASSWORD&quot;])))
+    if not db.scalar(select(MenuItem.id).limit(1)):
+        for name, price in [(&quot;Сырники&quot;, 150), (&quot;Борщ&quot;, 180), (&quot;Плов&quot;, 230), (&quot;Салат&quot;, 100), (&quot;Компот&quot;, 60)]:
+            db.add(MenuItem(name=name, price=price, category_id=1, is_available=True))
+print(&quot;Seed complete; demo users: student, student2, admin, cook, courier @example.com&quot;)
+</code></pre><h2>tests/conftest.py</h2><p>Автоматическая проверка поведения. Изоляция SQLite/fakeredis не заменяет интеграционные проверки PostgreSQL/RabbitMQ.</p><pre><code>import os
+os.environ.setdefault(&quot;JWT_SECRET&quot;, &quot;test-secret-at-least-thirty-two-characters&quot;)
+os.environ.setdefault(&quot;SERVICE_TOKEN&quot;, &quot;test-service-secret&quot;)
+os.environ.setdefault(&quot;DATABASE_URL&quot;, &quot;sqlite://&quot;)
+import pytest
+import fakeredis
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+from fastapi.testclient import TestClient
+from app.database import Base, get_db
+from app import models
+from app.core.security import hash_password, token
+@pytest.fixture
+def db():
+    engine=create_engine(&quot;sqlite://&quot;,connect_args={&quot;check_same_thread&quot;:False},poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    with sessionmaker(engine,expire_on_commit=False)() as s:
+        s.add_all([models.User(id=i,name=f&quot;user{i}&quot;,email=f&quot;u{i}@example.com&quot;,password_hash=hash_password(&quot;password123&quot;),role=role,balance=1000)
+                   for i,role in [(1,&quot;student&quot;),(2,&quot;student&quot;),(3,&quot;admin&quot;),(4,&quot;courier&quot;)]])
+        s.add(models.MenuItem(id=1,name=&quot;Сырники&quot;,price=150,category_id=1,is_available=True));s.commit()
+        yield s
+    engine.dispose()
+@pytest.fixture
+def cache(): return fakeredis.FakeRedis(decode_responses=True)
+@pytest.fixture
+def client(db,cache,monkeypatch):
+    import app.modules.menu.repository as menu
+    import app.core.rate_limit as rate
+    monkeypatch.setattr(menu,&quot;redis&quot;,cache);monkeypatch.setattr(rate,&quot;redis&quot;,cache)
+    from app.main import app
+    app.dependency_overrides[get_db]=lambda:db
+    # No context manager: startup warmup is independently tested through the repository.
+    yield TestClient(app)
+    app.dependency_overrides.clear()
+@pytest.fixture
+def auth(): return lambda uid:{&quot;Authorization&quot;:&quot;Bearer &quot;+token(uid)}
+</code></pre><h2>tests/test_cache.py</h2><p>Автоматическая проверка поведения. Изоляция SQLite/fakeredis не заменяет интеграционные проверки PostgreSQL/RabbitMQ.</p><pre><code>from decimal import Decimal
+from app.modules.menu.repository import MenuRepository
+from app.models import MenuItem
+def test_cache_hit_and_invalidation(db,cache,monkeypatch):
+    r=MenuRepository(db,cache);data=r.get_all();assert data[0][&#x27;name&#x27;]==&#x27;Сырники&#x27;
+    assert 290&lt;=cache.ttl(&#x27;menu:all&#x27;)&lt;=300
+    original=r._query
+    monkeypatch.setattr(r,&#x27;_query&#x27;,lambda *_: (_ for _ in ()).throw(AssertionError(&#x27;DB queried on cache hit&#x27;)))
+    assert r.get_all()==data
+    monkeypatch.setattr(r,&#x27;_query&#x27;,original)
+    r.get_all(1);assert 590&lt;=cache.ttl(&#x27;menu:category:1&#x27;)&lt;=600
+    r.save({&#x27;name&#x27;:&#x27;New&#x27;,&#x27;price&#x27;:Decimal(&#x27;170&#x27;),&#x27;category_id&#x27;:2,&#x27;is_available&#x27;:True},1)
+    assert cache.get(&#x27;menu:all&#x27;) is None and cache.get(&#x27;menu:category:1&#x27;) is None
+    assert r.get_all()[0][&#x27;name&#x27;]==&#x27;New&#x27;
+def test_redis_failure_read_fallback(db):
+    from redis.exceptions import ConnectionError
+    class Broken:
+        def get(self,key):raise ConnectionError()
+    assert MenuRepository(db,Broken()).get_all()[0][&#x27;id&#x27;]==1
+def test_stampede_single_loader(cache):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    r=MenuRepository(None,cache)
+    calls=[]
+    def load(category=None):
+        calls.append(1);time.sleep(.1);return [{&#x27;id&#x27;:1}]
+    r._query=load
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results=list(pool.map(lambda _:r.get_all(),range(8)))
+    assert len(calls)==1 and all(x==[{&#x27;id&#x27;:1}] for x in results)
+</code></pre><h2>tests/test_events.py</h2><p>Автоматическая проверка поведения. Изоляция SQLite/fakeredis не заменяет интеграционные проверки PostgreSQL/RabbitMQ.</p><pre><code>import json
+import pytest
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy import select,func
+from app.workers.consumer import validate,kitchen
+from app.models import KitchenOrder,ProcessedEvent
+def test_consumer_idempotent(db,monkeypatch):
+    import app.workers.consumer as consumer
+    monkeypatch.setattr(consumer,&#x27;SessionLocal&#x27;,sessionmaker(db.get_bind()))
+    event=validate(json.dumps({&#x27;event_id&#x27;:&#x27;e1&#x27;,&#x27;type&#x27;:&#x27;order.paid&#x27;,&#x27;order_id&#x27;:1}))
+    kitchen(event);kitchen(event)
+    assert db.scalar(select(func.count()).select_from(KitchenOrder))==1
+    assert db.scalar(select(func.count()).select_from(ProcessedEvent))==1
+@pytest.mark.parametrize(&#x27;payload&#x27;,[&#x27;oops&#x27;,&#x27;[]&#x27;,&#x27;{}&#x27;,&#x27;{&quot;event_id&quot;:&quot;e1&quot;,&quot;order_id&quot;:true,&quot;type&quot;:&quot;order.paid&quot;}&#x27;])
+def test_bad_events(payload):
+    with pytest.raises((ValueError,TypeError)):validate(payload)
+</code></pre><h2>tests/test_grpc.py</h2><p>Автоматическая проверка поведения. Изоляция SQLite/fakeredis не заменяет интеграционные проверки PostgreSQL/RabbitMQ.</p><pre><code>from concurrent import futures
+import grpc
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+import delivery_pb2 as pb
+import delivery_pb2_grpc as rpc
+from delivery.store import Base
+from delivery_server import Server
+@pytest.fixture
+def stub(monkeypatch):
+    import delivery_server
+    engine=create_engine(&#x27;sqlite://&#x27;,connect_args={&#x27;check_same_thread&#x27;:False},poolclass=StaticPool)
+    Base.metadata.create_all(engine);monkeypatch.setattr(delivery_server,&#x27;Session&#x27;,sessionmaker(engine))
+    server=grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    rpc.add_DeliveryServiceServicer_to_server(Server(),server)
+    port=server.add_insecure_port(&#x27;127.0.0.1:0&#x27;);server.start()
+    with grpc.insecure_channel(f&#x27;127.0.0.1:{port}&#x27;) as channel:yield rpc.DeliveryServiceStub(channel)
+    server.stop(0).wait();engine.dispose()
+META=((&#x27;x-service-token&#x27;,&#x27;test-service-secret&#x27;),)
+def test_grpc_roundtrip(stub):
+    assigned=stub.AssignCourier(pb.AssignCourierRequest(order_id=1,courier_id=4),metadata=META,timeout=3)
+    again=stub.AssignCourier(pb.AssignCourierRequest(order_id=1,courier_id=4),metadata=META,timeout=3)
+    assert assigned.delivery_id==again.delivery_id
+    assert stub.GetDelivery(pb.GetDeliveryRequest(order_id=1),metadata=META,timeout=3).courier_id==4
+    assert stub.CompleteDelivery(pb.CompleteDeliveryRequest(delivery_id=assigned.delivery_id),metadata=META,timeout=3).status==&#x27;delivered&#x27;
+def test_grpc_requires_token(stub):
+    with pytest.raises(grpc.RpcError) as e:stub.GetDelivery(pb.GetDeliveryRequest(order_id=1),timeout=3)
+    assert e.value.code()==grpc.StatusCode.UNAUTHENTICATED
+</code></pre><h2>tests/test_orders.py</h2><p>Автоматическая проверка поведения. Изоляция SQLite/fakeredis не заменяет интеграционные проверки PostgreSQL/RabbitMQ.</p><pre><code>from contextlib import contextmanager
+from types import SimpleNamespace
+from decimal import Decimal
+import pytest
+from sqlalchemy import select,func
+from app.models import User,Order,Outbox
+from app.modules.orders.service import OrderService
+from app.modules.orders.repository import OrderRepository
+from app.core.errors import DomainError
+class FakeRepository:
+    def __init__(self):
+        self.u=SimpleNamespace(id=1,balance=Decimal(&#x27;200&#x27;))
+        self.i=SimpleNamespace(id=1,price=Decimal(&#x27;150&#x27;),is_available=True)
+        self.events=[]
+    @contextmanager
+    def transaction(self):yield
+    def user(self,uid):return self.u
+    def item(self,iid):return self.i
+    def create(self,**data):return SimpleNamespace(id=10,**data)
+    def emit(self,topic,data):self.events.append((topic,data))
+def test_service_without_database():
+    r=FakeRepository();assert OrderService(r).create_order(1,1,1)==10
+    assert r.u.balance==50 and r.events[0][0]==&#x27;order.created&#x27;
+def test_service_insufficient_balance():
+    r=FakeRepository()
+    with pytest.raises(DomainError):OrderService(r).create_order(1,1,2)
+    assert r.u.balance==200 and r.events==[]
+def test_rollback_on_outbox_failure(db,monkeypatch):
+    r=OrderRepository(db)
+    def fail(*a):raise RuntimeError(&#x27;failure&#x27;)
+    monkeypatch.setattr(r,&#x27;emit&#x27;,fail)
+    with pytest.raises(RuntimeError):OrderService(r).create_order(1,1,1)
+    assert db.get(User,1).balance==1000
+    assert db.scalar(select(func.count()).select_from(Order))==0
+def test_payment_and_cancel_idempotency(db):
+    s=OrderService(OrderRepository(db));actor=db.get(User,1)
+    oid=s.create_order(1,1,1);s.pay(oid,actor);s.pay(oid,actor)
+    assert actor.balance==850
+    assert db.scalar(select(func.count()).select_from(Outbox).where(Outbox.topic==&#x27;order.paid&#x27;))==1
+    other=s.create_order(1,1,1);s.cancel(other,actor);s.cancel(other,actor)
+    assert actor.balance==850
+</code></pre><h2>tests/test_security.py</h2><p>Автоматическая проверка поведения. Изоляция SQLite/fakeredis не заменяет интеграционные проверки PostgreSQL/RabbitMQ.</p><pre><code>def test_unauthorized(client):
+    assert client.post(&#x27;/orders/create&#x27;,json={&#x27;item_id&#x27;:1,&#x27;quantity&#x27;:1}).status_code==401
+def test_wrong_role(client,auth):
+    assert client.get(&#x27;/kitchen/orders&#x27;,headers=auth(1)).status_code==403
+def test_foreign_order(client,auth):
+    oid=client.post(&#x27;/orders/create&#x27;,json={&#x27;item_id&#x27;:1,&#x27;quantity&#x27;:1},headers=auth(1)).json()[&#x27;order_id&#x27;]
+    assert client.post(f&#x27;/orders/{oid}/cancel&#x27;,headers=auth(2)).status_code==403
+def test_rate_limit(client):
+    for _ in range(5):
+        assert client.post(&#x27;/auth/login&#x27;,data={&#x27;username&#x27;:&#x27;u1@example.com&#x27;,&#x27;password&#x27;:&#x27;wrong&#x27;}).status_code==401
+    assert client.post(&#x27;/auth/login&#x27;,data={&#x27;username&#x27;:&#x27;u1@example.com&#x27;,&#x27;password&#x27;:&#x27;wrong&#x27;}).status_code==429
+def test_payload_cannot_impersonate(client,auth):
+    assert client.post(&#x27;/orders/create&#x27;,json={&#x27;item_id&#x27;:1,&#x27;quantity&#x27;:1,&#x27;user_id&#x27;:2},headers=auth(1)).status_code==422
+def test_login_and_registration(client):
+    r=client.post(&#x27;/users/register&#x27;,json={&#x27;name&#x27;:&#x27;New&#x27;,&#x27;email&#x27;:&#x27;new@example.com&#x27;,&#x27;password&#x27;:&#x27;password123&#x27;})
+    assert r.status_code==201 and r.json()[&#x27;role&#x27;]==&#x27;student&#x27; and &#x27;password_hash&#x27; not in r.json()
+    assert client.post(&#x27;/auth/login&#x27;,data={&#x27;username&#x27;:&#x27;new@example.com&#x27;,&#x27;password&#x27;:&#x27;password123&#x27;}).status_code==200
+def test_menu_protected(client,auth):
+    assert client.post(&#x27;/menu/items&#x27;,json={&#x27;name&#x27;:&#x27;Soup&#x27;,&#x27;price&#x27;:&#x27;30&#x27;},headers=auth(1)).status_code==403
+    assert client.post(&#x27;/menu/items&#x27;,json={&#x27;name&#x27;:&#x27;Soup&#x27;,&#x27;price&#x27;:&#x27;30&#x27;},headers=auth(3)).status_code==201
+def test_foreign_delivery_before_rpc(client,auth):
+    oid=client.post(&#x27;/orders/create&#x27;,json={&#x27;item_id&#x27;:1,&#x27;quantity&#x27;:1},headers=auth(1)).json()[&#x27;order_id&#x27;]
+    assert client.get(f&#x27;/delivery/{oid}&#x27;,headers=auth(2)).status_code==403
+</code></pre><h2>tests/test_tasks.py</h2><p>Автоматическая проверка поведения. Изоляция SQLite/fakeredis не заменяет интеграционные проверки PostgreSQL/RabbitMQ.</p><pre><code>from sqlalchemy.orm import sessionmaker
+from app.modules.orders.repository import OrderRepository
+from app.modules.orders.service import OrderService
+
+def test_receipt_idempotency(db,cache,tmp_path,monkeypatch):
+    import app.tasks.receipts as tasks
+    monkeypatch.setattr(tasks,&#x27;redis&#x27;,cache)
+    monkeypatch.setattr(tasks,&#x27;ARTIFACTS&#x27;,tmp_path)
+    monkeypatch.setattr(tasks,&#x27;SessionLocal&#x27;,sessionmaker(db.get_bind()))
+    oid=OrderService(OrderRepository(db)).create_order(1,1,1)
+    assert tasks.write_receipt(oid)==&#x27;done&#x27;
+    assert tasks.write_receipt(oid)==&#x27;already_done&#x27;
+    assert len(list(tmp_path.glob(&#x27;*.pdf&#x27;)))==1
+    assert len(list(tmp_path.glob(&#x27;*.json&#x27;)))==2
+</code></pre></html>

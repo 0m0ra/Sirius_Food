@@ -1,0 +1,27 @@
+{
+  "/menu": {
+    "status": 200,
+    "contains_dish": true,
+    "has_og_title": false
+  },
+  "/menu/1": {
+    "status": 200,
+    "contains_dish": true,
+    "has_og_title": true
+  },
+  "/menu-csr": {
+    "status": 200,
+    "contains_dish": false,
+    "has_og_title": false
+  },
+  "/menu-isr": {
+    "status": 200,
+    "contains_dish": true,
+    "has_og_title": false
+  },
+  "/menu/999999": {
+    "status": 200,
+    "contains_dish": false,
+    "has_og_title": false
+  }
+}

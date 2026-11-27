@@ -1,0 +1,6 @@
+@import "tailwindcss";
+body { background: #f7f5ef; color: #17332b; font-family: Arial, sans-serif; }
+main { max-width: 1000px; margin: 0 auto; padding: 3rem 1.5rem; }
+h1 { font-size: 2.5rem; font-weight: 700; margin-bottom: 1.5rem; }
+a { text-decoration: underline; }
+button { background:#17332b; color:white; padding:.8rem 1.2rem; border-radius:.5rem; }

@@ -1,0 +1,78 @@
+x-backend: &backend
+  build: .
+  env_file: .env
+  environment: &env
+    DATABASE_URL: postgresql+psycopg2://sirius:${POSTGRES_PASSWORD}@db:5432/sirius
+    REDIS_URL: redis://redis:6379/0
+    RABBITMQ_URL: amqp://sirius:${RABBIT_PASSWORD}@rabbitmq:5672/
+    DELIVERY_ADDRESS: delivery:50051
+    DELIVERY_DATABASE_URL: postgresql+psycopg2://sirius:${POSTGRES_PASSWORD}@delivery-db:5432/delivery
+    ARTIFACTS_DIR: /artifacts
+    CACHE_ENABLED: ${CACHE_ENABLED:-1}
+  volumes: ["receipts:/artifacts"]
+  depends_on:
+    db: {condition: service_healthy}
+    redis: {condition: service_healthy}
+    rabbitmq: {condition: service_healthy}
+    delivery-db: {condition: service_healthy}
+services:
+  db:
+    image: postgres:16-alpine
+    environment: {POSTGRES_DB: sirius, POSTGRES_USER: sirius, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"}
+    volumes: ["dbdata:/var/lib/postgresql/data"]
+    healthcheck: {test: [CMD-SHELL, "pg_isready -U sirius"], interval: 3s, timeout: 3s, retries: 30}
+  delivery-db:
+    image: postgres:16-alpine
+    environment: {POSTGRES_DB: delivery, POSTGRES_USER: sirius, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"}
+    volumes: ["deliverydata:/var/lib/postgresql/data"]
+    healthcheck: {test: [CMD-SHELL, "pg_isready -U sirius -d delivery"], interval: 3s, timeout: 3s, retries: 30}
+  redis:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, "yes"]
+    volumes: ["redisdata:/data"]
+    healthcheck: {test: [CMD, redis-cli, ping], interval: 3s, timeout: 3s, retries: 30}
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment: {RABBITMQ_DEFAULT_USER: sirius, RABBITMQ_DEFAULT_PASS: "${RABBIT_PASSWORD}"}
+    ports: ["127.0.0.1:15672:15672"]
+    volumes: ["rabbitdata:/var/lib/rabbitmq"]
+    healthcheck: {test: [CMD, rabbitmq-diagnostics, -q, ping], interval: 5s, timeout: 5s, retries: 30}
+  api:
+    <<: *backend
+    ports: ["127.0.0.1:8000:8000"]
+  delivery:
+    <<: *backend
+    command: python delivery_server.py
+    ports: ["127.0.0.1:50051:50051"]
+  celery:
+    <<: *backend
+    command: celery -A app.core.celery_app:celery_app worker --loglevel=info
+  beat:
+    <<: *backend
+    command: celery -A app.core.celery_app:celery_app beat --loglevel=info
+  flower:
+    <<: *backend
+    command: celery -A app.core.celery_app:celery_app flower --port=5555
+    ports: ["127.0.0.1:5555:5555"]
+  outbox:
+    <<: *backend
+    command: python -m app.workers.outbox
+  kitchen:
+    <<: *backend
+    command: python -m app.workers.consumer kitchen
+  delivery-consumer:
+    <<: *backend
+    command: python -m app.workers.consumer delivery
+  frontend:
+    build: ./frontend
+    environment:
+      API_URL: http://api:8000
+      NEXT_PUBLIC_API_URL: http://localhost:8000
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [api]
+volumes:
+  dbdata:
+  deliverydata:
+  redisdata:
+  rabbitdata:
+  receipts:
